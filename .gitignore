@@ -2,3 +2,6 @@ target
 *.jpg
 *.glb
 Cargo.lock
+/pliron
+/BiRefNet-Burn
+/burn_dinov3

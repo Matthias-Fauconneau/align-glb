@@ -1,11 +1,25 @@
 package= { name= 'align-glb', version= '0.0.0', edition= '2024' }
 
 [workspace]
+exclude = ["pliron", "BiRefNet-Burn", "burn_dinov3"]
 
 [dependencies]
 birefnet = { git= 'https://github.com/nusu-github/BiRefNet-Burn', features= ['cuda'] }
-burn = { version= '*', features= ['store', 'cuda'] }
+burn = { git= 'https://github.com/tracel-ai/burn', features= ['store', 'cuda'] }
 burn_dinov3 = { git= 'https://github.com/kingwingfly/burn_dinov3', features= ['store', 'cuda'] }
+cubecl-environment = { git = 'https://github.com/tracel-ai/cubecl', rev = '21afefd4d77cf5073779c58445a4161b5ecbf334', default-features = false }
+cubecl-runtime = { git = 'https://github.com/tracel-ai/cubecl', rev = '21afefd4d77cf5073779c58445a4161b5ecbf334', default-features = false }
 glam = '*'
 glbviewer = { path = '../glbviewer' }
 image = { version='*', default-features=false, features=['png'] }
+
+[patch.crates-io]
+pliron = { path = 'pliron' }
+pliron-derive = { path = 'pliron/pliron-derive' }
+pliron-llvm = { path = 'pliron/pliron-llvm' }
+
+[patch."https://github.com/nusu-github/BiRefNet-Burn"]
+birefnet = { path = 'BiRefNet-Burn/crates/birefnet' }
+
+[patch."https://github.com/kingwingfly/burn_dinov3"]
+burn_dinov3 = { path = 'burn_dinov3' }

@@ -1,5 +1,5 @@
 #[cfg(debug_assertions)]
-compile_error!("Debug builds are disabled for Burn/CubeCL");
+compile_error!("Never build debug Burn/CubeCL");
 
 mod defringe;
 mod score;
@@ -55,6 +55,10 @@ fn run_segment_only(args: &[String]) -> ! {
 }
 
 fn main() {
+    use cubecl_runtime::config::RuntimeConfig as _;
+    let _ = cubecl_runtime::config::CubeClRuntimeConfig::get();
+    cubecl_environment::environment::set_root("/var/cache/cubecl");
+
     let t_total = Instant::now();
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--segment-only") {

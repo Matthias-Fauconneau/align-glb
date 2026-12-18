@@ -1,0 +1,1 @@
+Never build debug Burn/CubeCL
