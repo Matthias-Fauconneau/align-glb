@@ -6,23 +6,63 @@ mod score;
 mod search;
 mod segment;
 
-use burn::{
-    store::{BurnpackStore, ModuleSnapshot},
-    tensor::Device,
-};
-use burn_dinov3::vit_huge_plus;
+use burn::tensor::{Device, FloatDType};
 use image::DynamicImage;
 use std::{
     env, fs,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
+    time::Instant,
 };
 
+fn run_segment_only(args: &[String]) -> ! {
+    let input_path = PathBuf::from(&args[2]);
+    let out_path = PathBuf::from(&args[3]);
+    let mut weights = PathBuf::from("/var/cache/models/general_lite.bpk");
+    let mut do_defringe = false;
+    let mut i = 4;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--birefnet-weights" => {
+                weights = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--defringe" => {
+                do_defringe = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("Unknown --segment-only arg: {other}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let mut device = Device::cuda(0);
+    segment::configure_f32(&mut device).expect("Failed to configure F32 precision");
+    let raw_rgba = image::open(&input_path)
+        .expect("Failed to open input image")
+        .to_rgba8();
+    let seg_input = if do_defringe {
+        let rgb = defringe::defringe(&DynamicImage::ImageRgba8(raw_rgba).to_rgb8());
+        DynamicImage::ImageRgb8(rgb)
+    } else {
+        DynamicImage::ImageRgba8(raw_rgba)
+    };
+    let ref_rgba = segment::segment(seg_input, &weights, &device)
+        .expect("Failed to segment opaque image");
+    ref_rgba.save(&out_path).expect("Failed to save segmented png");
+    std::process::exit(0);
+}
+
 fn main() {
+    let t_total = Instant::now();
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--segment-only") {
+        run_segment_only(&args);
+    }
     if args.len() < 3 {
         eprintln!(
-            "Usage: {} <model.glb> <input.png> [-o out.png] [--pose-joints j1,j2] [--weights path.bpk] [--birefnet-weights path.bpk] [--defringe]",
+            "Usage: {} <model.glb> <input.png> [-o out.png] [--pose-joints j1,j2] [--vith16plus] [--embed-size 224|384] [--batch-size N] [--weights path.bpk] [--coarse-weights path.bpk] [--birefnet-weights path.bpk] [--defringe]",
             args[0]
         );
         std::process::exit(1);
@@ -33,8 +73,12 @@ fn main() {
     let mut output: Option<PathBuf> = None;
     let mut joints: Vec<String> = Vec::new();
     let mut weights = PathBuf::from("/var/cache/models/dinov3_vith16plus_pretrain_lvd1689m.bpk");
+    let mut coarse_weights = PathBuf::from("/var/cache/models/dinov3_vitl16_pretrain_lvd1689m.bpk");
     let mut birefnet_weights = PathBuf::from("/var/cache/models/general_lite.bpk");
     let mut do_defringe = false;
+    let mut use_h16plus = false;
+    let mut embed_size: usize = 224;
+    let mut batch_size: usize = 18;
 
     let mut i = 3;
     while i < args.len() {
@@ -51,12 +95,33 @@ fn main() {
                     .collect();
                 i += 2;
             }
+            "--vith16plus" => {
+                use_h16plus = true;
+                i += 1;
+            }
+            "--embed-size" => {
+                embed_size = args[i + 1].parse().expect("Invalid --embed-size");
+                assert!(
+                    embed_size == 224 || embed_size == 384,
+                    "--embed-size must be 224 or 384"
+                );
+                i += 2;
+            }
             "--weights" => {
                 weights = PathBuf::from(&args[i + 1]);
+                use_h16plus = true;
+                i += 2;
+            }
+            "--coarse-weights" => {
+                coarse_weights = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
             "--birefnet-weights" => {
                 birefnet_weights = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--batch-size" => {
+                batch_size = args[i + 1].parse().expect("Invalid --batch-size");
                 i += 2;
             }
             "--defringe" => {
@@ -70,9 +135,10 @@ fn main() {
         }
     }
 
-    let mut device = Device::cuda(0);
-    segment::configure_f32(&mut device).expect("Failed to configure F32 precision");
+    let tmp_dir = env::temp_dir().join(format!("glb_align_rs_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).unwrap();
 
+    let t_seg = Instant::now();
     let raw_rgba = image::open(&input_path)
         .expect("Failed to open input image")
         .to_rgba8();
@@ -83,17 +149,31 @@ fn main() {
     }
 
     let ref_rgba = if opaque {
-        let seg_input = if do_defringe {
-            let rgb = defringe::defringe(&DynamicImage::ImageRgba8(raw_rgba).to_rgb8());
-            DynamicImage::ImageRgb8(rgb)
-        } else {
-            DynamicImage::ImageRgba8(raw_rgba)
-        };
-        segment::segment(seg_input, &birefnet_weights, &device)
-            .expect("Failed to segment opaque image")
+        let seg_path = tmp_dir.join("seg_ref.png");
+        let exe = env::current_exe().expect("Failed to get current_exe");
+        let mut cmd = Command::new(exe);
+        cmd.arg("--segment-only")
+            .arg(&input_path)
+            .arg(&seg_path)
+            .arg("--birefnet-weights")
+            .arg(&birefnet_weights);
+        if do_defringe {
+            cmd.arg("--defringe");
+        }
+        let status = cmd.status().expect("Failed to spawn segmentation subprocess");
+        assert!(status.success(), "Segmentation subprocess failed");
+        image::open(&seg_path)
+            .expect("Failed to open segmented image")
+            .to_rgba8()
     } else {
         raw_rgba
     };
+    eprintln!("[profile] segment: {:.2?}", t_seg.elapsed());
+
+    let mut device = Device::cuda(0);
+    device
+        .configure(FloatDType::BF16)
+        .expect("Failed to configure BF16 precision");
 
     if let Some(ref out_path) = output {
         let cropped = score::crop_rgba(&ref_rgba);
@@ -104,45 +184,24 @@ fn main() {
         cropped.save(ref_save).unwrap();
     }
 
-    let (ref_mask, ref_chw) = score::prep_rgba(&ref_rgba, 128, 224);
-
-    let mut model = vit_huge_plus(16, &device);
-    let mut store = BurnpackStore::from_file(&weights);
-    let res = model
-        .load_from(&mut store)
-        .expect("Failed to load .bpk checkpoint");
-    assert!(res.missing.is_empty() && res.errors.is_empty(), "{res}");
-
-    let ref_emb = score::embed_batch(&model, &[ref_chw], 224, &device, 1)
-        .pop()
-        .unwrap();
-
-    let tmp_dir = env::temp_dir().join(format!("glb_align_rs_{}", std::process::id()));
+    let t_search = Instant::now();
     let win = search::search(
         &glb,
-        &tmp_dir,
-        &ref_mask,
-        &ref_emb.0,
-        &ref_emb.1,
-        &model,
+        &ref_rgba,
+        &coarse_weights,
+        &weights,
+        use_h16plus,
+        embed_size,
         &device,
         &joints,
+        batch_size,
     );
+    eprintln!("[profile] search_total: {:.2?}", t_search.elapsed());
 
     if let Some(ref out_path) = output {
-        let mut cmd = Command::new("glbviewer");
-        cmd.arg(&glb)
-            .args(["--view", &win.view_arg(), "--fov", &win.fov.to_string(), "--size", "512"])
-            .arg("--output")
-            .arg(out_path)
-            .arg("-f");
-        for pa in &win.poses {
-            cmd.args(["--pose", pa]);
-        }
-        cmd.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
+        let t_final = Instant::now();
+        search::render_final(&glb, &win, 512, out_path);
+        eprintln!("[profile] render_final: {:.2?}", t_final.elapsed());
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -161,4 +220,5 @@ fn main() {
         win.iou,
         win.sim
     );
+    eprintln!("[profile] total: {:.2?}", t_total.elapsed());
 }

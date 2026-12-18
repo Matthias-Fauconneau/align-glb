@@ -1,7 +1,7 @@
 use burn::tensor::{DType, Device, Tensor, TensorData};
 use burn_dinov3::{DinoVisionTransformer, PretrainNormalization};
 use image::{GenericImageView, ImageBuffer, Rgba, RgbaImage, imageops::FilterType};
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -27,7 +27,7 @@ pub struct RenderedView {
     pub roll: f32,
     pub fov: f32,
     pub poses: Vec<String>,
-    pub path: PathBuf,
+    pub rgba: RgbaImage,
 }
 
 pub fn crop_rgba(img: &RgbaImage) -> RgbaImage {
@@ -60,13 +60,16 @@ pub fn prep_rgba(rgba: &RgbaImage, mask_sz: u32, img_sz: u32) -> (Vec<bool>, Vec
         ((side - h) / 2) as i64,
     );
 
-    let mask_img = image::imageops::resize(&padded, mask_sz, mask_sz, FilterType::Triangle);
-    let mask: Vec<bool> = mask_img.pixels().map(|p| p[3] > 64).collect();
+    let mask = mask_from_padded(&padded, mask_sz);
 
-    let rgb_img = image::imageops::resize(&padded, img_sz, img_sz, FilterType::CatmullRom);
+    let rgb_cow: Cow<'_, RgbaImage> = if side == img_sz {
+        Cow::Borrowed(&padded)
+    } else {
+        Cow::Owned(image::imageops::resize(&padded, img_sz, img_sz, FilterType::CatmullRom))
+    };
     let plane = (img_sz * img_sz) as usize;
     let mut chw = vec![0.0f32; 3 * plane];
-    for (i, p) in rgb_img.pixels().enumerate() {
+    for (i, p) in rgb_cow.pixels().enumerate() {
         let a = p[3] as f32 / 255.0;
         chw[i] = (p[0] as f32 / 255.0) * a + (1.0 - a);
         chw[plane + i] = (p[1] as f32 / 255.0) * a + (1.0 - a);
@@ -75,9 +78,48 @@ pub fn prep_rgba(rgba: &RgbaImage, mask_sz: u32, img_sz: u32) -> (Vec<bool>, Vec
     (mask, chw)
 }
 
-pub fn prep_image(path: &Path, mask_sz: u32, img_sz: u32) -> (Vec<bool>, Vec<f32>) {
-    let rgba = image::open(path).expect("Failed to open image").to_rgba8();
-    prep_rgba(&rgba, mask_sz, img_sz)
+fn mask_from_padded(padded: &RgbaImage, mask_sz: u32) -> Vec<bool> {
+    let mask_img = image::imageops::resize(padded, mask_sz, mask_sz, FilterType::Triangle);
+    mask_img.pixels().map(|p| p[3] > 64).collect()
+}
+
+pub fn compute_iou(a: &[bool], b: &[bool]) -> f32 {
+    let mut inter = 0u32;
+    let mut union = 0u32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if x && y {
+            inter += 1;
+        }
+        if x || y {
+            union += 1;
+        }
+    }
+    if union > 0 { inter as f32 / union as f32 } else { 0.0 }
+}
+
+pub fn filter_top_iou(ref_mask: &[bool], views: Vec<RenderedView>, top_k: usize) -> Vec<RenderedView> {
+    if views.len() <= top_k {
+        return views;
+    }
+    let mut scored: Vec<(f32, RenderedView)> = views
+        .into_iter()
+        .map(|v| {
+            let cropped = crop_rgba(&v.rgba);
+            let (w, h) = cropped.dimensions();
+            let side = w.max(h);
+            let mut padded: RgbaImage = ImageBuffer::from_pixel(side, side, Rgba([0, 0, 0, 0]));
+            image::imageops::overlay(
+                &mut padded,
+                &cropped,
+                ((side - w) / 2) as i64,
+                ((side - h) / 2) as i64,
+            );
+            let mask = mask_from_padded(&padded, 128);
+            (compute_iou(ref_mask, &mask), v)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().take(top_k).map(|(_, v)| v).collect()
 }
 
 fn l2_norm(v: &mut [f32]) {
@@ -133,16 +175,28 @@ pub fn score_candidates(
     device: &Device,
     iou_w: f32,
     use_patch: bool,
+    img_sz: usize,
+    batch_size: usize,
 ) -> Vec<Candidate> {
+    let t_prep = std::time::Instant::now();
     let mut masks = Vec::with_capacity(rendered.len());
     let mut chws = Vec::with_capacity(rendered.len());
     for view in rendered {
-        let (m, chw) = prep_image(&view.path, 128, 224);
+        let (m, chw) = prep_rgba(&view.rgba, 128, img_sz as u32);
         masks.push(m);
         chws.push(chw);
     }
+    let prep_elapsed = t_prep.elapsed();
 
-    let embeds = embed_batch(model, &chws, 224, device, 16);
+    let t_emb = std::time::Instant::now();
+    let embeds = embed_batch(model, &chws, img_sz, device, batch_size);
+    device.memory_cleanup();
+    eprintln!(
+        "[profile] score {} views: prep={:.2?}, embed={:.2?}",
+        rendered.len(),
+        prep_elapsed,
+        t_emb.elapsed()
+    );
     let dim = ref_cls.len();
     let n_patches = ref_pat.len() / dim;
 
@@ -166,17 +220,7 @@ pub fn score_candidates(
                 c_sim
             };
 
-            let mut inter = 0u32;
-            let mut union = 0u32;
-            for (&a, &b) in ref_mask.iter().zip(mask.iter()) {
-                if a && b {
-                    inter += 1;
-                }
-                if a || b {
-                    union += 1;
-                }
-            }
-            let iou = if union > 0 { inter as f32 / union as f32 } else { 0.0 };
+            let iou = compute_iou(ref_mask, mask);
             let score = iou_w * iou + (1.0 - iou_w) * sim.max(0.0);
 
             Candidate {
