@@ -16,6 +16,23 @@ use std::{collections::HashSet, path::Path, time::Instant};
 
 const GOLDEN_ANGLE_DEG: f32 = 137.507_77;
 
+#[derive(Clone, Copy, Debug)]
+pub struct SearchOptions {
+    pub search_roll: bool,
+    pub pose_yaw_range: f32,
+    pub pose_pitch_range: f32,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            search_roll: false,
+            pose_yaw_range: 50.0,
+            pose_pitch_range: 20.0,
+        }
+    }
+}
+
 fn wrap_yaw(y: f32) -> f32 {
     (y + 180.0).rem_euclid(360.0) - 180.0
 }
@@ -195,38 +212,57 @@ fn fibonacci_sphere_views(n: usize, max_sin_pitch: f32) -> Vec<(f32, f32, f32)> 
         .collect()
 }
 
-fn compass_18_neighbors(
+fn compass_neighbors(
     base: (f32, f32, f32),
     sy: f32,
     sp: f32,
     sr: f32,
+    search_roll: bool,
     seen: &mut HashSet<(i32, i32, i32)>,
 ) -> Vec<(f32, f32, f32)> {
-    let offsets = [
+    let mut offsets = vec![
         (sy, 0.0, 0.0),
         (-sy, 0.0, 0.0),
         (0.0, sp, 0.0),
         (0.0, -sp, 0.0),
-        (0.0, 0.0, sr),
-        (0.0, 0.0, -sr),
         (sy, sp, 0.0),
         (sy, -sp, 0.0),
         (-sy, sp, 0.0),
         (-sy, -sp, 0.0),
-        (sy, 0.0, sr),
-        (sy, 0.0, -sr),
-        (-sy, 0.0, sr),
-        (-sy, 0.0, -sr),
-        (0.0, sp, sr),
-        (0.0, sp, -sr),
-        (0.0, -sp, sr),
-        (0.0, -sp, -sr),
     ];
-    let mut out = Vec::with_capacity(18);
+    if search_roll {
+        offsets.extend([
+            (0.0, 0.0, sr),
+            (0.0, 0.0, -sr),
+            (sy, 0.0, sr),
+            (sy, 0.0, -sr),
+            (-sy, 0.0, sr),
+            (-sy, 0.0, -sr),
+            (0.0, sp, sr),
+            (0.0, sp, -sr),
+            (0.0, -sp, sr),
+            (0.0, -sp, -sr),
+        ]);
+    } else {
+        // Pack coarse + half-step + wider axial probes into one full 18-sample 2D batch.
+        offsets.extend([
+            (sy * 0.5, 0.0, 0.0),
+            (-sy * 0.5, 0.0, 0.0),
+            (0.0, sp * 0.5, 0.0),
+            (0.0, -sp * 0.5, 0.0),
+            (sy * 0.5, sp * 0.5, 0.0),
+            (sy * 0.5, -sp * 0.5, 0.0),
+            (-sy * 0.5, sp * 0.5, 0.0),
+            (-sy * 0.5, -sp * 0.5, 0.0),
+            (sy * 2.0, 0.0, 0.0),
+            (-sy * 2.0, 0.0, 0.0),
+        ]);
+    }
+    let mut out = Vec::with_capacity(offsets.len());
     for (dy, dp, dr) in offsets {
         let y = wrap_yaw(base.0 + dy);
         let p = (base.1 + dp).clamp(-85.0, 85.0);
-        let r = base.2 + dr;
+        let r = if search_roll { base.2 + dr } else { 0.0 };
         if seen.insert(view_key(y, p, r)) {
             out.push((y, p, r));
         }
@@ -244,6 +280,7 @@ pub fn search(
     device: &Device,
     joints: &[String],
     batch_size: usize,
+    opts: SearchOptions,
 ) -> Candidate {
     let sz = embed_size as u32;
     let (ref_mask, ref_chw) = prep_rgba(ref_rgba, 128, sz);
@@ -253,11 +290,11 @@ pub fn search(
         .expect("Failed to load GLB in HeadlessRenderer");
     eprintln!("[profile] load_glb: {:.2?}", t_load_glb.elapsed());
 
-    // Stage 1: Fibonacci sphere (64 views, ±50° pitch band) -> conservative silhouette filter (top 16) -> ViT-L/16
+    // Stage 1: Fibonacci sphere (64 views, ±50° pitch band) -> conservative silhouette filter (top batch_size) -> ViT-L/16
     let c_views = fibonacci_sphere_views(64, 50.0f32.to_radians().sin());
     let c_rend = render_views(&mut renderer, &c_views, sz, 25.0, &[]);
     let t_sil = Instant::now();
-    let c_filtered = filter_top_iou(&ref_mask, c_rend, 16);
+    let c_filtered = filter_top_iou(&ref_mask, c_rend, batch_size);
     eprintln!(
         "[profile] coarse_silhouette_filter (64 -> {}): {:.2?}",
         c_filtered.len(),
@@ -270,7 +307,7 @@ pub fn search(
     eprintln!("[profile] load_vitl16: {:.2?}", t_lc.elapsed());
 
     let t_re = Instant::now();
-    let coarse_ref_emb = embed_batch(&coarse_model, &[ref_chw.clone()], embed_size, device, 1)
+    let coarse_ref_emb = embed_batch(&coarse_model, &[ref_chw.clone()], embed_size, device, batch_size)
         .pop()
         .unwrap();
     eprintln!("[profile] ref_embed: {:.2?}", t_re.elapsed());
@@ -299,7 +336,7 @@ pub fn search(
         eprintln!("[profile] load_vith16plus: {:.2?}", t_lf.elapsed());
 
         let t_fre = Instant::now();
-        let fe = embed_batch(&fm, &[ref_chw], embed_size, device, 1)
+        let fe = embed_batch(&fm, &[ref_chw], embed_size, device, batch_size)
             .pop()
             .unwrap();
         eprintln!("[profile] fine_ref_embed: {:.2?}", t_fre.elapsed());
@@ -328,18 +365,23 @@ pub fn search(
         (coarse_model, coarse_ref_emb, b)
     };
 
-    // Stage 2: 3D (yaw, pitch, roll) Hooke-Jeeves Batched Compass Search (18 neighbors + pattern step)
+    // Stage 2: Hooke-Jeeves Batched Compass Search (18 packed samples per batch)
     let mut seen = HashSet::new();
     seen.insert(view_key(base.yaw, base.pitch, base.roll));
     for (sy, sp, sr) in [
         (12.0f32, 8.0f32, 10.0f32),
-        (6.0, 4.0, 5.0),
-        (3.0, 2.0, 2.5),
+        (4.0, 3.0, 4.0),
         (1.5, 1.0, 1.25),
     ] {
         for _ in 0..2 {
-            let neighbors =
-                compass_18_neighbors((base.yaw, base.pitch, base.roll), sy, sp, sr, &mut seen);
+            let neighbors = compass_neighbors(
+                (base.yaw, base.pitch, base.roll),
+                sy,
+                sp,
+                sr,
+                opts.search_roll,
+                &mut seen,
+            );
             if neighbors.is_empty() {
                 break;
             }
@@ -360,36 +402,18 @@ pub fn search(
             if best_n.score <= base.score {
                 break;
             }
-            let pat_y = wrap_yaw(2.0 * best_n.yaw - base.yaw);
-            let pat_p = (2.0 * best_n.pitch - base.pitch).clamp(-85.0, 85.0);
-            let pat_r = 2.0 * best_n.roll - base.roll;
             base = best_n;
-            if seen.insert(view_key(pat_y, pat_p, pat_r)) {
-                let p_rend = render_views(&mut renderer, &[(pat_y, pat_p, pat_r)], sz, 25.0, &[]);
-                let pat_cand = score_candidates(
-                    &ref_mask,
-                    &ref_emb.0,
-                    &ref_emb.1,
-                    &fine_model,
-                    &p_rend,
-                    device,
-                    0.55,
-                    false,
-                    embed_size,
-                    batch_size,
-                )
-                .remove(0);
-                if pat_cand.score > base.score {
-                    base = pat_cand;
-                }
-            }
         }
     }
 
-    // Stage 3: FOV optimization — 5-point logarithmic bracket + fine 4-point bracket
+    // Stage 3: FOV optimization — single packed logarithmic sweep across batch_size samples
     let best_view = [(base.yaw, base.pitch, base.roll)];
-    let mut fov_rend = Vec::new();
-    for fov in [10.0f32, 15.0, 22.0, 33.0, 50.0] {
+    let fov_count = batch_size.max(2);
+    let mut fov_rend = Vec::with_capacity(fov_count);
+    let (fov_min, fov_max) = (8.0f32, 65.0f32);
+    for i in 0..fov_count {
+        let t = i as f32 / (fov_count - 1) as f32;
+        let fov = fov_min * (fov_max / fov_min).powf(t);
         fov_rend.extend(render_views(&mut renderer, &best_view, sz, fov, &[]));
     }
     let mut win = score_candidates(
@@ -405,29 +429,6 @@ pub fn search(
         batch_size,
     )
     .remove(0);
-
-    let f0 = win.fov;
-    let mut fine_fov_rend = Vec::new();
-    for mul in [0.84f32, 0.92, 1.09, 1.19] {
-        let fov = (f0 * mul).clamp(6.0, 75.0);
-        fine_fov_rend.extend(render_views(&mut renderer, &best_view, sz, fov, &[]));
-    }
-    let fine_fov_best = score_candidates(
-        &ref_mask,
-        &ref_emb.0,
-        &ref_emb.1,
-        &fine_model,
-        &fine_fov_rend,
-        device,
-        0.55,
-        false,
-        embed_size,
-        batch_size,
-    )
-    .remove(0);
-    if fine_fov_best.score > win.score {
-        win = fine_fov_best;
-    }
     drop(renderer);
 
     // Stage 4: Optional joint pose sweep — 2D Fibonacci lattice (18 points) + 2D Hooke-Jeeves compass
@@ -442,8 +443,8 @@ pub fn search(
         for i in 0..n_fib {
             let u = (i as f32 + 0.5) / n_fib as f32;
             let v = ((i as f32 * phi).fract() + 0.5 / n_fib as f32).min(0.999);
-            let py = (u * 2.0 - 1.0) * 50.0;
-            let pp = (v * 2.0 - 1.0) * 25.0;
+            let py = (u * 2.0 - 1.0) * opts.pose_yaw_range;
+            let pp = (v * 2.0 - 1.0) * opts.pose_pitch_range;
             seen_p.insert(((py * 10.0).round() as i32, (pp * 10.0).round() as i32));
             p_pts.push((py, pp));
             p_rend.push(render_pose_view(
@@ -484,7 +485,7 @@ pub fn search(
             })
             .unwrap_or((0.0, 0.0));
 
-        for (sy, sp) in [(16.0f32, 10.0f32), (8.0, 5.0), (4.0, 2.5)] {
+        for (sy, sp) in [(16.0f32, 10.0f32), (6.0, 4.0)] {
             let mut batch_pts = Vec::new();
             let mut batch_rend = Vec::new();
             for (dy, dp) in [
@@ -496,9 +497,19 @@ pub fn search(
                 (sy, -sp),
                 (-sy, sp),
                 (-sy, -sp),
+                (sy * 0.5, 0.0),
+                (-sy * 0.5, 0.0),
+                (0.0, sp * 0.5),
+                (0.0, -sp * 0.5),
+                (sy * 0.5, sp * 0.5),
+                (sy * 0.5, -sp * 0.5),
+                (-sy * 0.5, sp * 0.5),
+                (-sy * 0.5, -sp * 0.5),
+                (sy * 1.5, 0.0),
+                (-sy * 1.5, 0.0),
             ] {
-                let py = (base_p.0 + dy).clamp(-60.0, 60.0);
-                let pp = (base_p.1 + dp).clamp(-35.0, 35.0);
+                let py = (base_p.0 + dy).clamp(-opts.pose_yaw_range, opts.pose_yaw_range);
+                let pp = (base_p.1 + dp).clamp(-opts.pose_pitch_range, opts.pose_pitch_range);
                 if seen_p.insert(((py * 10.0).round() as i32, (pp * 10.0).round() as i32)) {
                     batch_pts.push((py, pp));
                     batch_rend.push(render_pose_view(
@@ -538,38 +549,8 @@ pub fn search(
                         top.poses.first() == Some(&expected)
                     })
                     .unwrap_or(base_p);
-                let pat_py = (2.0 * new_p.0 - base_p.0).clamp(-60.0, 60.0);
-                let pat_pp = (2.0 * new_p.1 - base_p.1).clamp(-35.0, 35.0);
                 best_cand = top;
                 base_p = new_p;
-                if seen_p.insert(((pat_py * 10.0).round() as i32, (pat_pp * 10.0).round() as i32)) {
-                    let pr = render_pose_view(
-                        glb,
-                        (win.yaw, win.pitch, win.roll),
-                        sz,
-                        win.fov,
-                        joints,
-                        pat_py,
-                        pat_pp,
-                    );
-                    let pat_cand = score_candidates(
-                        &ref_mask,
-                        &ref_emb.0,
-                        &ref_emb.1,
-                        &fine_model,
-                        &[pr],
-                        device,
-                        0.0,
-                        true,
-                        embed_size,
-                        batch_size,
-                    )
-                    .remove(0);
-                    if pat_cand.score > best_cand.score {
-                        best_cand = pat_cand;
-                        base_p = (pat_py, pat_pp);
-                    }
-                }
             }
         }
         win = best_cand;

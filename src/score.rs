@@ -138,10 +138,18 @@ pub fn embed_batch(
 ) -> Vec<(Vec<f32>, Vec<f32>)> {
     let model_dtype = model.patch_embed.proj.weight.val().dtype();
     let mut out = Vec::with_capacity(chws.len());
+    let plane_len = 3 * img_sz * img_sz;
     for chunk in chws.chunks(batch_size) {
         let bs = chunk.len();
-        let flat: Vec<f32> = chunk.iter().flat_map(|v| v.iter().copied()).collect();
-        let raw = Tensor::<4>::from_data(TensorData::new(flat, [bs, 3, img_sz, img_sz]), device)
+        let mut flat: Vec<f32> = Vec::with_capacity(batch_size * plane_len);
+        for v in chunk {
+            flat.extend_from_slice(v);
+        }
+        // Pad partial batches to batch_size so CubeCL only autotunes a single tensor shape.
+        if bs < batch_size {
+            flat.resize(batch_size * plane_len, 0.0);
+        }
+        let raw = Tensor::<4>::from_data(TensorData::new(flat, [batch_size, 3, img_sz, img_sz]), device)
             .cast(model_dtype);
         let norm_img = PretrainNormalization::Lvd1689m.normalize(raw);
         let feats = model.forward_features(norm_img, None);

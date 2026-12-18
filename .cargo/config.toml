@@ -2,3 +2,4 @@
 CUDARC_CUDA_VERSION = "13040"
 CXX = "g++" #required when compiling cubecl-llvm so its C++ shims match the libstdc++ ABI of the bundled LLVM static libraries
 LLVM_SYS_231_PREFIX = "/usr/lib/llvm/23"
+TRACEL_LLVM_PATH = "/opt/tracel-llvm"

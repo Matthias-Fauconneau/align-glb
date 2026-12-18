@@ -66,7 +66,7 @@ fn main() {
     }
     if args.len() < 3 {
         eprintln!(
-            "Usage: {} <model.glb> <input.png> [-o out.png] [--pose-joints j1,j2] [--vith16plus] [--embed-size 224|384] [--batch-size N] [--weights path.bpk] [--coarse-weights path.bpk] [--birefnet-weights path.bpk] [--defringe]",
+            "Usage: {} <model.glb> <input.png> [-o out.png] [--pose-out path.pose] [--pose-joints j1,j2] [--pose-yaw-range deg] [--pose-pitch-range deg] [--search-roll] [--vith16plus] [--embed-size 224|384] [--batch-size N] [--weights path.bpk] [--coarse-weights path.bpk] [--birefnet-weights path.bpk] [--defringe]",
             args[0]
         );
         std::process::exit(1);
@@ -75,7 +75,9 @@ fn main() {
     let glb = PathBuf::from(&args[1]);
     let input_path = PathBuf::from(&args[2]);
     let mut output: Option<PathBuf> = None;
+    let mut pose_out: Option<PathBuf> = None;
     let mut joints: Vec<String> = Vec::new();
+    let mut search_opts = search::SearchOptions::default();
     let mut weights = PathBuf::from("/var/cache/models/dinov3_vith16plus_pretrain_lvd1689m.bpk");
     let mut coarse_weights = PathBuf::from("/var/cache/models/dinov3_vitl16_pretrain_lvd1689m.bpk");
     let mut birefnet_weights = PathBuf::from("/var/cache/models/general_lite.bpk");
@@ -91,6 +93,10 @@ fn main() {
                 output = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--pose-out" => {
+                pose_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--pose-joints" => {
                 joints = args[i + 1]
                     .split(',')
@@ -98,6 +104,18 @@ fn main() {
                     .filter(|s| !s.is_empty())
                     .collect();
                 i += 2;
+            }
+            "--pose-yaw-range" => {
+                search_opts.pose_yaw_range = args[i + 1].parse().expect("Invalid --pose-yaw-range");
+                i += 2;
+            }
+            "--pose-pitch-range" => {
+                search_opts.pose_pitch_range = args[i + 1].parse().expect("Invalid --pose-pitch-range");
+                i += 2;
+            }
+            "--search-roll" => {
+                search_opts.search_roll = true;
+                i += 1;
             }
             "--vith16plus" => {
                 use_h16plus = true;
@@ -199,6 +217,7 @@ fn main() {
         &device,
         &joints,
         batch_size,
+        search_opts,
     );
     eprintln!("[profile] search_total: {:.2?}", t_search.elapsed());
 
@@ -215,14 +234,20 @@ fn main() {
         .map(|p| format!("--pose {p}"))
         .collect::<Vec<_>>()
         .join(" ");
+    let pose_flags = if pose_str.is_empty() {
+        format!("--view {} --fov {}", win.view_arg(), win.fov)
+    } else {
+        format!("--view {} --fov {} {}", win.view_arg(), win.fov, pose_str)
+    };
+    let pose_path = pose_out.unwrap_or_else(|| glb.with_extension("pose"));
+    fs::write(&pose_path, format!("{pose_flags}\n")).expect("Failed to write .pose file");
     println!(
-        "Best: --view {} --fov {} {} (score={:.4}, IoU={:.4}, sim={:.4})",
-        win.view_arg(),
-        win.fov,
-        pose_str,
+        "Best: {} (score={:.4}, IoU={:.4}, sim={:.4}) -> {}",
+        pose_flags,
         win.score,
         win.iou,
-        win.sim
+        win.sim,
+        pose_path.display()
     );
     eprintln!("[profile] total: {:.2?}", t_total.elapsed());
 }
