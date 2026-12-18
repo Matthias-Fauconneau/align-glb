@@ -1,0 +1,9 @@
+package= { name= 'align-glb', version= '0.0.0', edition= '2024' }
+
+[workspace]
+
+[dependencies]
+birefnet = { git= 'https://github.com/nusu-github/BiRefNet-Burn', features= ['cuda'] }
+burn = { version= '*', features= ['store', 'cuda'] }
+burn_dinov3 = { git= 'https://github.com/kingwingfly/burn_dinov3', features= ['store', 'cuda'] }
+image = { version='*', default-features=false, features=['png'] }
